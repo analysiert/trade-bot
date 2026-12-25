@@ -431,7 +431,8 @@ def send_discord(text):
     if not url:
         raise SystemExit("DISCORD_WEBHOOK is not set.")
     request = urllib.request.Request(
-        url, data=json.dumps({"content": text[:2000]}).encode(),
+        url, data=json.dumps({"content": text[:2000],
+                         "allowed_mentions": {"parse": ["everyone"]}}).encode(),
         headers={"Content-Type": "application/json", "User-Agent": "trade-assistant"})
     try:
         urllib.request.urlopen(request, timeout=20).close()
@@ -454,7 +455,7 @@ def discord_run(symbols, a, state_file="seen.json"):
     if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
         send_discord("Trade Assistant is connected. Scanned %d coins." % (len(symbols) - failed))
     for text in alerts:
-        send_discord(text)
+        send_discord("@everyone\n" + text)
     with open(state_file, "w") as f:
         json.dump(sorted(seen)[-500:], f)
 
