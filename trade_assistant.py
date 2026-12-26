@@ -442,22 +442,96 @@ def send_discord(text):
     time.sleep(1)  # stay under Discord's rate limit
 
 
+LOOKBACK = 8  # candles to re-check, so late or skipped runs don't lose entries
+
+
+def missed_entry(symbol, c, seen):
+    """Newest unsent entry in the last LOOKBACK candles that is still open, or None."""
+    ind = indicators(c)
+    for i in range(len(c) - 1, len(c) - 1 - LOOKBACK, -1):
+        side, _ = signal(c, ind, i)
+        if side == "WAIT":
+            continue
+        if (symbol, side, c[i]["time"]) in seen:
+            return None  # nothing newer than what was already sent
+        entry = c[i]["close"]
+        stop, target = levels(side, entry, ind["atr"][i])
+        up = side == "LONG"
+        over = any((k["low"] <= stop or k["high"] >= target) if up else
+                   (k["high"] >= stop or k["low"] <= target) for k in c[i + 1:])
+        if over:
+            return None  # already hit the stop or target, too late
+        return {"side": side, "time": c[i]["time"], "age": len(c) - 1 - i, "entry": entry,
+                "stop": stop, "target": target, "rsi": ind["rsi"][i]}
+    return None
+
+
+def describe(symbol, e, price, c, a):
+    """The Discord message for one entry."""
+    up = e["side"] == "LONG"
+    cost = 2 * (FEE + SLIPPAGE) * 100
+    win = abs(e["target"] - e["entry"]) / e["entry"] * 100 - cost
+    loss = abs(e["entry"] - e["stop"]) / e["entry"] * 100 + cost
+    results = backtest(c, a.risk)[0]
+    wins = sum(pnl > 0 for _, pnl in results)
+    past = ("%d of %d recent trades won" % (wins, len(results))) if results else "no recent trades"
+    minutes = {"5m": 5, "15m": 15, "1h": 60, "4h": 240, "1d": 1440}[a.interval]
+    age = "" if e["age"] == 0 else " | found late, about %d min old" % (e["age"] * minutes)
+    return ("%s **%s: you can %s this coin** (%s%s)\n"
+            "Entry %.6g | price now %.6g\nStop loss %.6g | Target %.6g\n"
+            "After fees: win %+.2f%% | loss -%.2f%%\n"
+            "Why: %s trend, %s off EMA20, RSI %.0f\nHistory: %s"
+            % ("\U0001F7E2" if up else "\U0001F534", symbol[:-4], e["side"], a.interval, age,
+               e["entry"], price, e["stop"], e["target"], win, loss,
+               "up" if up else "down", "bounce" if up else "rejection", e["rsi"], past))
+
+
 def discord_run(symbols, a, state_file="seen.json"):
-    """One scan. Send only entries that have not been sent before."""
+    """One scan. Send entries that have not been sent, plus one status message a day."""
     try:
         with open(state_file) as f:
-            seen = {tuple(x) for x in json.load(f)}
-    except (OSError, ValueError):
-        seen = set()
-    alerts, failed = scan(symbols, a, None, seen)
-    if failed == len(symbols):
+            data = json.load(f)
+        if isinstance(data, list):  # file saved by the older version
+            data = {"seen": data, "day": ""}
+        seen, day = {tuple(x) for x in data["seen"]}, data["day"]
+    except (OSError, ValueError, KeyError):
+        seen, day = set(), ""
+
+    def save():
+        with open(state_file, "w") as f:
+            json.dump({"seen": sorted(seen, key=lambda x: x[2])[-500:], "day": day}, f)
+
+    checked = 0
+    for symbol in symbols:
+        try:
+            c, source = get_data(symbol, a.interval, 1000, a.source)
+            if len(c) <= WARMUP:
+                raise ValueError("not enough history")
+            checked += 1
+            e = missed_entry(symbol, c, seen)
+            if not e:
+                continue
+            price = live_price(symbol, source)
+        except (urllib.error.URLError, OSError, ValueError) as error:
+            print("No data for %s: %s" % (symbol, error))
+            continue
+        s = 1 if e["side"] == "LONG" else -1
+        if s * (price - e["stop"]) <= 0 or s * (price - e["target"]) >= 0:
+            continue
+        send_discord("@everyone\n" + describe(symbol, e, price, c, a))
+        seen.add((symbol, e["side"], e["time"]))
+        save()  # save right away so a later failure can't cause a repeat
+        print("Sent %s %s" % (symbol, e["side"]))
+
+    if not checked:
         raise SystemExit("Could not get data for any coin.")
-    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
-        send_discord("Trade Assistant is connected. Scanned %d coins." % (len(symbols) - failed))
-    for text in alerts:
-        send_discord("@everyone\n" + text)
-    with open(state_file, "w") as f:
-        json.dump(sorted(seen)[-500:], f)
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" or today != day:
+        send_discord("Trade Assistant is running. Checked %d of %d coins on %s."
+                     % (checked, len(symbols), a.interval))
+        day = today
+    save()
+    print("Checked %d coins." % checked)
 
 
 def main(position=None):
